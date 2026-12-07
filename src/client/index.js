@@ -42,10 +42,15 @@ const NS = 'dsh-context-effort'
 export function contextOccupancy(pressure) {
   const usedTokens = pressure?.projectedTokens ?? pressure?.pressureTokens
   if (usedTokens === undefined || pressure?.contextWindow === undefined) return null
+  const cw = pressure.contextWindow
+  // host 偶发上报 contextWindow: 0 / NaN / 负数 / undefined —— 视作不可用，
+  // 否则 usedTokens / 0 → Infinity，percent = Infinity%，SVG dash NaN。
+  if (!Number.isFinite(cw) || cw <= 0) return null
+  if (!Number.isFinite(usedTokens) || usedTokens < 0) return null
   return {
-    percent: Math.min(100, Math.round((usedTokens / pressure.contextWindow) * 100)),
+    percent: Math.min(100, Math.max(0, Math.round((usedTokens / cw) * 100))),
     usedTokens,
-    contextWindow: pressure.contextWindow,
+    contextWindow: cw,
   }
 }
 
@@ -384,6 +389,11 @@ export function ContextEffort(props) {
       ? null
       : `${current.provider}\u0000${current.model}`
 
+  // 用 ref 持有最新 current，让下面读容量的 useEffect 不必把 current 对象放进依赖：
+  // select/Effort 切换会让 current 引用变，而 modelKey 已唯一标识目标模型。
+  const currentRef = useRef(current)
+  currentRef.current = current
+
   /**
    * 每次切换模型（或打开面板）都重新读一次该模型声明的容量。
    * 读路径与写路径共用 configForms 的共享镜像。
@@ -393,18 +403,20 @@ export function ContextEffort(props) {
     if (typeof readModelCapacity !== 'function' || typeof resolveSettingsNs !== 'function') {
       return undefined
     }
+    const cur = currentRef.current
+    if (cur === null || cur === undefined) return undefined
     let cancelled = false
     setCapacityError(null)
     setCapacitySaved(false)
     ;(async () => {
-      const resolved = await resolveSettingsNs(current.provider)
+      const resolved = await resolveSettingsNs(cur.provider)
       if (cancelled) return
       if (resolved.ok !== true) {
         setDeclaredCapacity(undefined)
         setCapacityDraft('')
         return
       }
-      const read = await readModelCapacity(current.provider, current.model, resolved.settingsNs)
+      const read = await readModelCapacity(cur.provider, cur.model, resolved.settingsNs)
       if (cancelled) return
       if (read.ok !== true) {
         setDeclaredCapacity(undefined)
@@ -420,7 +432,8 @@ export function ContextEffort(props) {
     return () => {
       cancelled = true
     }
-  }, [open, modelKey, readModelCapacity, resolveSettingsNs, current])
+    // 依赖刻意不含 `current`：只对 modelKey 敏感，最新 current 由 ref 提供。
+  }, [open, modelKey, readModelCapacity, resolveSettingsNs])
 
   /** 保存当前模型的 contextWindow。 */
   const onSaveCapacity = useCallback(async () => {
@@ -492,8 +505,11 @@ export function ContextEffort(props) {
           setEnablingError(result.error ?? '写入模型配置失败')
           return
         }
-        // 写入成功后重新拉目录，让 host 侧新能力反映到 UI。
-        if (typeof load === 'function') load()
+        // 写入成功后**同步等待**目录刷新：host 还很慢地把 reasoningEfforts
+        // 元数据刷进目录时 select 会被拒（effort not offered）。
+        if (typeof load === 'function') {
+          try { await load() } catch { /* 忽略加载失败，尝试 select 由 select 自身抛 */ }
+        }
       }
       const selection = buildEffortSelection(current, effort)
       if (selection !== null) select(selection)
@@ -501,9 +517,13 @@ export function ContextEffort(props) {
     [current, select, effortLevels.synthetic, enableEfforts, resolveSettingsNs, load],
   )
 
+  // onPickModel 刻意把 defaultEffort 传 undefined：让 host 的 directory.select
+  // 走 retainEffort 机制去保留用户当前的 reasoningEffort（新模型支持的话），
+  // 否则才回退到 defaultEffort。传 model.reasoning?.defaultEffort 会强行覆盖
+  // 用户已选的 level。
   const onPickModel = useCallback(
-    (provider, model, defaultEffort) => {
-      select(buildModelSelection(provider, model, defaultEffort))
+    (provider, model) => {
+      select(buildModelSelection(provider, model, undefined))
     },
     [select],
   )
@@ -942,12 +962,7 @@ export function ContextEffort(props) {
                                         ? 'ce-chip ce-chip--model ce-chipActive'
                                         : 'ce-chip ce-chip--model',
                                     disabled: busy,
-                                    onClick: () =>
-                                      onPickModel(
-                                        group.id,
-                                        model.id,
-                                        model.reasoning?.defaultEffort,
-                                      ),
+                                    onClick: () => onPickModel(group.id, model.id),
                                   },
                                   model.name ?? model.id,
                                 ),
@@ -1043,9 +1058,14 @@ function usePanelPosition({ open, anchorRef, panelRef, side = 'top', gap = 8, ma
       return undefined
     }
     let alive = true
-    // 首帧面板尚未渲染，拿不到真实尺寸；下一帧再算一次。
-    const first = window.requestAnimationFrame(() => { if (alive) compute() })
-    const second = window.requestAnimationFrame(() => { if (alive) compute() })
+    // 首帧面板尚未渲染，拿不到真实尺寸：等下一次绘制拿到真实 offsetWidth/Height。
+    // 链式 rAF 而非两次独立调度，避免同帧双算。
+    let second = 0
+    const first = window.requestAnimationFrame(() => {
+      if (!alive) return
+      compute()
+      second = window.requestAnimationFrame(() => { if (alive) compute() })
+    })
     let observer
     if (typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(() => compute())
@@ -1236,7 +1256,13 @@ const CSS_TAG_ID = 'dsh-context-effort/ContextEffort.css'
 
 function installCss() {
   if (typeof document === 'undefined') return
-  if (document.querySelector(`style[data-plugin-css=${JSON.stringify(CSS_TAG_ID)}]`) !== null) return
+  const selector = `style[data-plugin-css=${JSON.stringify(CSS_TAG_ID)}]`
+  const existing = document.querySelector(selector)
+  if (existing !== null) {
+    // HMR / 插件热更后 CSS 可能已新版；旧 tag 同 ID 但内容旧 —— 覆盖。
+    if (existing.textContent !== CSS) existing.textContent = CSS
+    return
+  }
   const tag = document.createElement('style')
   tag.dataset.plugin = 'dsh-context-effort'
   tag.dataset.pluginCss = CSS_TAG_ID
@@ -1296,11 +1322,13 @@ export const inject = [
   'sessions',
   'remote',
   'remote.session',
-  // 写模型配置要枚举可配置 provider（拿 settingsNs）。必须显式列出：
-  // cordis 的上下文 Proxy 对**未声明的子命名空间属性访问**直接抛
-  // `cannot get property "remote.llm" without inject`——只靠 ctx.get() 兜底
-  // 会在拿不到服务名时整条写路径失效（2026-10-16 实测就是这个问题）。
-  'remote.llm',
+  // 注意：刻意**不**在这里声明 `remote.llm` / `configForms`。
+  // 模块级 inject 是插件加载的硬依赖，列出来会让"宿主没有这些服务"时
+  // 整插件加载失败（连上下文计量都一起没了）。写模型配置是**增强**能力，
+  // 应通过下方 scope.optional(...) 惰性获取：
+  //   - `scope.get('remote.llm')` 走 ReflectService.get，不经属性守卫，永远安全；
+  //   - 属性访问（`scope.remote.llm`）需要 inject 声明，我已不在此列，所以
+  //     resolveSettingsNs 里属性路径会被 try/catch 兜住 → 返回 undefined。
 ]
 
 /**
@@ -1390,7 +1418,7 @@ export function apply(ctx) {
 
   ctx.effect(() => ctx.locale.register(NS, dicts), 'dsh-context-effort: dictionaries')
 
-  ctx.inject(['slots', 'modelDirectories', 'sessions', 'remote', 'configForms'], (scope) => {
+  ctx.inject(['slots', 'modelDirectories', 'sessions', 'remote'], (scope) => {
     const models = scope.modelDirectories
     const sessions = scope.sessions
     const remote = scope.remote
